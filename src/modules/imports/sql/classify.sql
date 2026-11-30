@@ -666,6 +666,16 @@ UPDATE t_stud_c SET
 --                     → CONFLICTO estricto: no se sobrescribe, se revisa a mano.
 --   • Las horas comparadas excluyen las de origen MANUAL (correcciones desde el perfil):
 --     ni se comparan ni se modifican nunca.
+--   • Nueva, pero el estudiante ya tiene (o trae en el mismo lote) una participación en
+--     OTRO proyecto de la misma institución, con el mismo título y la misma fecha de
+--     inicio → CONFLICTO (participacion_en_proyecto_gemelo / ..._gemela_en_lote...): es el
+--     mismo servicio reportado con otro correlativo; no se inserta para no duplicar horas.
+--   • Ya existe y el cambio es FINALIZA o AJUSTE_HORAS, pero el estudiante tiene una
+--     gemela CON HORAS en otro correlativo (o, si ella tiene 0 h, una gemela en el mismo
+--     lote) → CONFLICTO
+--     (actualizacion_con_gemelo_con_horas / actualizacion_con_gemela_en_lote): no se
+--     finaliza ni se le suman horas solo. Las gemelas con 0 h no bloquean a la que sí
+--     las tiene, así que la participación "buena" se sigue actualizando normal.
 CREATE TEMP TABLE t_enr_c ON COMMIT DROP AS
 WITH base AS (
     SELECT e.*,
@@ -677,11 +687,35 @@ WITH base AS (
              WHERE hm.enrollment_id = pe.id AND hm.origen <> 'MANUAL') AS e_horas,
            d.decision         AS dec_decision,
            d.horas_existentes AS dec_horas_existentes,
-           d.horas_reporte    AS dec_horas_reporte
+           d.horas_reporte    AS dec_horas_reporte,
+           pc.institution_id  AS gem_institution_id,
+           fn_nombre_clave(pc.titulo) AS gem_clave,
+           gem.gemelos,
+           gem.gemelos_con_horas
     FROM t_enr e
     JOIN t_proj_c pc ON pc.codigo_css = e.cod_institucion AND pc.correlativo = e.correlativo
     JOIN t_stud_c sc ON sc.carnet = e.carnet
     LEFT JOIN project_enrollments pe ON pe.student_id = sc.student_id AND pe.project_id = pc.project_id
+    -- Participación gemela ya guardada: el mismo estudiante, en OTRO proyecto de la misma
+    -- institución con el mismo título (nombre_clave) y la misma fecha de inicio. Pasa cuando
+    -- dos cortes del mismo reporte de horas traen el programa con correlativos distintos
+    -- (p. ej. FGR 524/33 en Derecho.pdf y 524/34 en Ciencias juridicas.pdf, revisión
+    -- 30/11/2026). Insertar la fila, o finalizar / subir horas a una participación que ya
+    -- existe, duplicaría sus horas. `gemelos_con_horas`: las gemelas que ya tienen horas.
+    LEFT JOIN LATERAL (
+        SELECT string_agg(DISTINCT ic.codigo_css || '/' || coalesce(o.correlativo_css, 'sin_correlativo'), ',') AS gemelos,
+               string_agg(DISTINCT ic.codigo_css || '/' || coalesce(o.correlativo_css, 'sin_correlativo'), ',')
+                   FILTER (WHERE EXISTS (SELECT 1 FROM hour_movements gh WHERE gh.enrollment_id = g.id)) AS gemelos_con_horas
+        FROM project_enrollments g
+        JOIN projects o ON o.id = g.project_id
+        JOIN institutions ic ON ic.id = o.institution_id
+        WHERE sc.student_id IS NOT NULL AND pc.institution_id IS NOT NULL
+          AND g.student_id = sc.student_id
+          AND g.project_id IS DISTINCT FROM pc.project_id
+          AND o.institution_id = pc.institution_id
+          AND o.nombre_clave = fn_nombre_clave(pc.titulo)
+          AND g.asignada_en = e.asignada_en
+    ) gem ON true
     LEFT JOIN import_enrollment_decisions d
            ON d.batch_id = fn_import_actual() AND d.clave = e.carnet || '@' || e.cod_institucion || '/' || e.correlativo
 ),
@@ -692,8 +726,15 @@ cmp AS (
            b.enrollment_id IS NOT NULL AND b.e_asignada <> b.asignada_en             AS d_inicio,
            b.enrollment_id IS NOT NULL AND b.e_cerrada IS DISTINCT FROM b.cerrada_en AS d_fin,
            -- Con correlativos alternos, dos filas del lote pueden caer en el mismo proyecto.
-           CASE WHEN b.project_id IS NOT NULL THEN count(*) OVER (PARTITION BY b.carnet, b.project_id) ELSE 1 END AS repetidas
+           CASE WHEN b.project_id IS NOT NULL THEN count(*) OVER (PARTITION BY b.carnet, b.project_id) ELSE 1 END AS repetidas,
+           -- Lo mismo dentro del lote: dos filas del estudiante con la misma institución,
+           -- título y fecha de inicio que van a proyectos distintos (otro correlativo).
+           CASE WHEN b.gem_institution_id IS NULL THEN false
+                ELSE min(coalesce(b.project_id::text, b.correlativo)) OVER w
+                     <> max(coalesce(b.project_id::text, b.correlativo)) OVER w
+           END AS gemela_en_lote
     FROM base b
+    WINDOW w AS (PARTITION BY b.carnet, b.gem_institution_id, b.gem_clave, b.asignada_en)
 ),
 tipo AS (
     SELECT c.*,
@@ -721,6 +762,22 @@ CROSS JOIN LATERAL (
             CASE WHEN t.proj_estado = 'CONFLICTO' THEN 'proyecto_en_conflicto' END,
             CASE WHEN t.stud_estado = 'CONFLICTO' THEN 'estudiante_en_conflicto' END,
             CASE WHEN t.repetidas > 1 THEN 'participacion_repetida_por_correlativo_alterno' END,
+            -- Se resuelven en la revisión excluyendo la fila del corte viejo (o, si de verdad
+            -- son dos participaciones, registrando el correlativo como alias / revisando a mano).
+            CASE WHEN t.enrollment_id IS NULL AND t.gemelos IS NOT NULL
+                 THEN 'participacion_en_proyecto_gemelo:' || t.gemelos END,
+            CASE WHEN t.enrollment_id IS NULL AND t.gemela_en_lote
+                 THEN 'participacion_gemela_en_lote_con_otro_correlativo' END,
+            -- Participación que YA existe y que el reporte finalizaría o a la que subiría horas,
+            -- teniendo una gemela con horas en otro correlativo (o una gemela en el mismo lote):
+            -- aplicarlo duplicaría horas. Ni la decisión ACEPTAR_REPORTE lo desbloquea.
+            CASE WHEN t.enrollment_id IS NOT NULL AND t.cambio IN ('FINALIZA', 'AJUSTE_HORAS')
+                      AND t.gemelos_con_horas IS NOT NULL
+                 THEN 'actualizacion_con_gemelo_con_horas:' || t.gemelos_con_horas END,
+            -- En el lote solo se frena la copia sin horas: la gemela que ya las tiene sigue.
+            CASE WHEN t.enrollment_id IS NOT NULL AND t.cambio IN ('FINALIZA', 'AJUSTE_HORAS')
+                      AND t.gemela_en_lote AND t.e_horas = 0
+                 THEN 'actualizacion_con_gemela_en_lote' END,
             CASE WHEN t.cambio = 'BLOQUEO' AND t.d_estado AND t.e_estado IN ('FINALIZADA', 'RETIRADA', 'CANCELADA')
                  THEN 'retroceso_de_estado' END,
             CASE WHEN t.cambio = 'BLOQUEO' AND t.horas < t.e_horas THEN 'horas_disminuyen' END,

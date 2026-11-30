@@ -318,7 +318,10 @@ async function main(): Promise<void> {
     // ── 6. Formatos de nombre (migración 014) ───────────────────────────────
     console.log('\n6) Formatos de nombre: mayúsculas, tildes, puntuación, NBSP, NFD, correlativos');
     let carnetSeq = 99_000_000;
-    type FilaLote = { cod: string; institucion: string; corr: string; proyecto: string; carnet?: string };
+    type FilaLote = {
+      cod: string; institucion: string; corr: string; proyecto: string; carnet?: string;
+      estado?: 'Finalizado' | 'Activo'; horas?: number; fechaInicio?: string; fechaFin?: string;
+    };
     /** Plantilla de revisión sintética: entra por el flujo real de importación (con su cuadre). */
     const plantilla = (nombre: string, filas: FilaLote[]) => {
       const archivo = `${nombre}.pdf`;
@@ -326,9 +329,10 @@ async function main(): Promise<void> {
         const carnet = f.carnet ?? String(++carnetSeq).padStart(8, '0');
         return {
           archivo, pagina: 1, linea: idx + 1, bloque: null, proyectoNombre: f.proyecto, correlativo: f.corr, carnet,
-          nombreCompleto: `PRUEBA, CLAVE ALUMNO ${carnet}`, fechaInicio: '01/02/2026', fechaFin: '01/03/2026',
-          codInstitucion: f.cod, institucion: f.institucion, carrera: 'INGENIERIA CIVIL', horasAsignadas: '100',
-          estado: 'Finalizado', textoOriginal: '', advertencias: [] as string[],
+          nombreCompleto: `PRUEBA, CLAVE ALUMNO ${carnet}`, fechaInicio: f.fechaInicio ?? '01/02/2026',
+          fechaFin: f.fechaFin ?? (f.estado === 'Activo' ? '01/01/1900' : '01/03/2026'),
+          codInstitucion: f.cod, institucion: f.institucion, carrera: 'INGENIERIA CIVIL', horasAsignadas: String(f.horas ?? (f.estado === 'Activo' ? 0 : 100)),
+          estado: f.estado ?? 'Finalizado', textoOriginal: '', advertencias: [] as string[],
         };
       });
       const total = (metrica: 'ALUMNOS' | 'HORAS', valor: number) =>
@@ -337,7 +341,7 @@ async function main(): Promise<void> {
         extractions: [{
           file: { archivo, tipo: 'PDF_DETALLE_HORAS', sha256: randomBytes(32).toString('hex'), paginas: 1,
                   titulo: 'Detalle de Horas por Proyecto', periodoDesde: '01/01/2026', periodoHasta: '20/11/2026', generadoEn: null },
-          pdfRows, xlsRows: [], controlTotals: [total('ALUMNOS', pdfRows.length), total('HORAS', pdfRows.length * 100)], unparsed: [],
+          pdfRows, xlsRows: [], controlTotals: [total('ALUMNOS', pdfRows.length), total('HORAS', pdfRows.reduce((s, r) => s + Number(r.horasAsignadas), 0))], unparsed: [],
         }],
         rechazados: [],
         generadoEn: new Date(),
@@ -477,6 +481,104 @@ async function main(): Promise<void> {
       createInstitutionSchema.parse({ nombre: 'CENTRO PRUEBA MULTI.', confirmarSimilar: true }),
     )) as unknown as { id: string };
     check('institución equivalente confirmada: se crea a sabiendas', typeof instConfirmada.id === 'string');
+
+    // ── 7. Participaciones gemelas (mismo servicio con otro correlativo) ───────
+    // Caso real FGR 524/33 – 524/34 (revisión 30/11/2026): dos cortes del mismo reporte
+    // traían a los mismos estudiantes con correlativos distintos y las horas se duplicaban.
+    console.log('\n7) Participaciones gemelas: mismo estudiante, institución, título y fecha de inicio');
+    const G = { cod: '90007', institucion: 'CENTRO PRUEBA GEMELAS', proyecto: 'PROGRAMA GEMELO PRUEBA' };
+    const [cX, cY, cW, cU] = ['91000001', '91000002', '91000003', '91000004'];
+    const horasDe = async (carnet: string, corr: string) => {
+      const [r] = await q<{ horas: number; n: number }>(
+        `SELECT coalesce(sum(hm.horas), 0)::int AS horas, count(DISTINCT pe.id)::int AS n
+         FROM project_enrollments pe JOIN students s ON s.id = pe.student_id
+         JOIN projects p ON p.id = pe.project_id JOIN institutions i ON i.id = p.institution_id
+         LEFT JOIN hour_movements hm ON hm.enrollment_id = pe.id
+         WHERE s.carnet = :carnet AND i.codigo_css = :cod AND p.correlativo_css = :corr`,
+        { carnet, cod: G.cod, corr },
+      );
+      return r!;
+    };
+    const motivo = (lote: Lote, clave: string, prefijo: string) =>
+      (part(lote, clave)?.motivos ?? []).some((m) => m.startsWith(prefijo));
+
+    // A. Carga original en 90007/1.
+    const gA = plantilla('gemelas-a', [
+      { ...G, corr: '1', carnet: cX, horas: 100 },
+      { ...G, corr: '1', carnet: cY, horas: 200 },
+    ]);
+    const lA = L(await importsService.createPreview([gA.file], actor));
+    await importsService.confirm(lA.id, actor, lA.huella!);
+
+    // B. Otro corte con el mismo programa en 90007/2 (participaciones nuevas).
+    const gB = plantilla('gemelas-b', [
+      { ...G, corr: '2', carnet: cX, horas: 100 },
+      { ...G, corr: '2', carnet: cY, estado: 'Activo' },
+      { ...G, corr: '2', carnet: cW, horas: 100 },
+      { ...G, corr: '3', carnet: cX, proyecto: 'OTRO PROGRAMA PRUEBA', horas: 100 },
+      { ...G, corr: '6', carnet: cX, fechaInicio: '15/08/2026', fechaFin: '15/09/2026', horas: 100 },
+      { ...G, corr: '4', carnet: cU, proyecto: 'PROGRAMA LOTE PRUEBA', horas: 100 },
+      { ...G, corr: '5', carnet: cU, proyecto: 'PROGRAMA LOTE PRUEBA', horas: 100 },
+    ]);
+    let lB = L(await importsService.createPreview([gB.file], actor));
+    const pk = (carnet: string, corr: string) => `${carnet}@${G.cod}/${corr}`;
+    check('nueva con gemela guardada (Finalizado): CONFLICTO participacion_en_proyecto_gemelo:90007/1',
+      part(lB, pk(cX, '2'))?.estado === 'CONFLICTO' && motivo(lB, pk(cX, '2'), 'participacion_en_proyecto_gemelo:90007/1'),
+      part(lB, pk(cX, '2'))?.motivos);
+    check('nueva con gemela guardada (Activo): CONFLICTO',
+      part(lB, pk(cY, '2'))?.estado === 'CONFLICTO' && motivo(lB, pk(cY, '2'), 'participacion_en_proyecto_gemelo:'),
+      part(lB, pk(cY, '2'))?.motivos);
+    check('estudiante nuevo en el mismo proyecto: se inserta',
+      part(lB, pk(cW, '2'))?.accion === 'INSERTAR', part(lB, pk(cW, '2')));
+    check('mismo estudiante en un proyecto de otro título: se inserta',
+      part(lB, pk(cX, '3'))?.accion === 'INSERTAR', part(lB, pk(cX, '3')));
+    check('mismo título con otra fecha de inicio: se inserta',
+      part(lB, pk(cX, '6'))?.accion === 'INSERTAR', part(lB, pk(cX, '6')));
+    check('dos filas nuevas gemelas en el mismo lote: ambas CONFLICTO',
+      ['4', '5'].every((c) => part(lB, pk(cU, c))?.estado === 'CONFLICTO'
+        && motivo(lB, pk(cU, c), 'participacion_gemela_en_lote_con_otro_correlativo')),
+      ['4', '5'].map((c) => part(lB, pk(cU, c))?.motivos));
+    lB = L(await importsService.confirm(lB.id, actor, lB.huella!));
+    const [x2, y2, w2] = await Promise.all([horasDe(cX, '2'), horasDe(cY, '2'), horasDe(cW, '2')]);
+    check('tras confirmar: las gemelas no se insertaron y lo legítimo sí',
+      x2.n === 0 && y2.n === 0 && w2.n === 1 && w2.horas === 100, { x2, y2, w2 });
+
+    // C. Situación "opción B": copias sin horas de X (FINALIZADA) e Y (EN_CURSO) en 90007/2.
+    await sequelize.query(
+      `INSERT INTO project_enrollments (project_id, student_id, estado, asignada_en, cerrada_en)
+       SELECT p2.id, pe.student_id, CASE WHEN s.carnet = :cX THEN 'FINALIZADA' ELSE 'EN_CURSO' END,
+              pe.asignada_en, CASE WHEN s.carnet = :cX THEN pe.cerrada_en END
+       FROM project_enrollments pe JOIN students s ON s.id = pe.student_id
+       JOIN projects p1 ON p1.id = pe.project_id JOIN institutions i ON i.id = p1.institution_id
+       JOIN projects p2 ON p2.institution_id = i.id AND p2.correlativo_css = '2'
+       WHERE i.codigo_css = :cod AND p1.correlativo_css = '1' AND s.carnet IN (:cX, :cY)`,
+      { replacements: { cX, cY, cod: G.cod } },
+    );
+    const gC = plantilla('gemelas-c', [
+      { ...G, corr: '2', carnet: cX, horas: 100 },                          // FINALIZADA 0 h → AJUSTE_HORAS
+      { ...G, corr: '2', carnet: cY, horas: 200 },                          // EN_CURSO → FINALIZA
+      { ...G, corr: '1', carnet: cY, horas: 250, fechaFin: '01/04/2026' },  // la buena: AJUSTE_HORAS
+    ]);
+    let lC = L(await importsService.createPreview([gC.file], actor));
+    check('existente FINALIZADA 0 h que subiría horas con gemela con horas: CONFLICTO',
+      part(lC, pk(cX, '2'))?.estado === 'CONFLICTO' && motivo(lC, pk(cX, '2'), 'actualizacion_con_gemelo_con_horas:90007/1'),
+      part(lC, pk(cX, '2'))?.motivos);
+    check('existente EN_CURSO que se finalizaría con gemela con horas: CONFLICTO (no ACTUALIZAR)',
+      part(lC, pk(cY, '2'))?.estado === 'CONFLICTO' && part(lC, pk(cY, '2'))?.accion === 'NINGUNA'
+        && motivo(lC, pk(cY, '2'), 'actualizacion_con_gemelo_con_horas:90007/1'),
+      part(lC, pk(cY, '2')));
+    check('la gemela con horas (aunque la copia venga en el mismo lote) no se bloquea por gemela',
+      !(part(lC, pk(cY, '1'))?.motivos ?? []).some((m) => m.startsWith('actualizacion_con_gemel')),
+      part(lC, pk(cY, '1'))?.motivos);
+    lC = L(await importReviewService.decide(lC.id, { huella: lC.huella!, clave: pk(cX, '2'), decision: 'ACEPTAR_REPORTE', justificacion: 'Prueba: no debe desbloquear' }, actor));
+    check('ACEPTAR_REPORTE no desbloquea la copia gemela', part(lC, pk(cX, '2'))?.estado === 'CONFLICTO', part(lC, pk(cX, '2'))?.motivos);
+    lC = L(await importReviewService.decide(lC.id, { huella: lC.huella!, clave: pk(cY, '1'), decision: 'ACEPTAR_REPORTE', justificacion: 'El CSS corrigió horas' }, actor));
+    check('la participación buena sí acepta el ajuste: ADVERTENCIA + ACTUALIZAR',
+      part(lC, pk(cY, '1'))?.estado === 'ADVERTENCIA' && part(lC, pk(cY, '1'))?.accion === 'ACTUALIZAR', part(lC, pk(cY, '1')));
+    await importsService.confirm(lC.id, actor, lC.huella!);
+    const [x2c, y2c, y1c] = await Promise.all([horasDe(cX, '2'), horasDe(cY, '2'), horasDe(cY, '1')]);
+    check('tras confirmar: las copias siguen con 0 h y la buena tiene las horas del reporte',
+      x2c.horas === 0 && y2c.horas === 0 && y1c.horas === 250, { x2c, y2c, y1c });
   } finally {
     await sequelize.close();
     if (!keepDb) await admin((c) => c.query(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`));
