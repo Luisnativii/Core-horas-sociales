@@ -31,6 +31,7 @@ import type { ListProjectsQuery } from '../schemas/project.schemas.js';
 // ─── Filas SQL ───────────────────────────────────────────────────────────────
 export interface ProjectRow {
   id: string;
+  revision: string;
   titulo: string;
   descripcion: string;
   resumen: string | null;
@@ -129,6 +130,7 @@ export interface ProjectStudentDTO {
 
 export interface ProjectListDTO {
   id: string;
+  revision: string;
   titulo: string;
   nombre: string;
   descripcion: string;
@@ -207,6 +209,7 @@ export interface ProjectMapDTO {
 // ─── SQL base ────────────────────────────────────────────────────────────────
 const PROJECT_BASE_SQL = `
   SELECT p.id, p.titulo, p.descripcion, p.resumen, COALESCE(p.ubicacion, '') AS ubicacion,
+         to_char(p.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS revision,
          p.estado, ${projectStatusSql('p')} AS status,
          to_char(p.fecha_inicio, 'YYYY-MM-DD') AS fecha_inicio,
          to_char(p.fecha_cierre, 'YYYY-MM-DD') AS fecha_cierre,
@@ -361,6 +364,7 @@ export async function fetchProjectStudents(projectId: string, t?: Transaction): 
 export function toListDTO(row: ProjectRow): ProjectListDTO {
   return {
     id: row.id,
+    revision: row.revision,
     titulo: row.titulo,
     nombre: row.titulo,
     descripcion: row.descripcion,

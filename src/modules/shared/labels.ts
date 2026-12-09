@@ -6,21 +6,25 @@
 import { normalizeText } from '../../core/database/sql.js';
 
 // ─── Estado de proyecto ──────────────────────────────────────────────────────
-export const PROJECT_ESTADOS = ['BORRADOR', 'ACTIVO', 'PAUSADO', 'FINALIZADO', 'CANCELADO'] as const;
+export const PROJECT_ESTADOS = ['BORRADOR', 'ACTIVO', 'PAUSADO', 'FINALIZADO', 'CANCELADO', 'ABANDONADO'] as const;
 export type ProjectEstado = (typeof PROJECT_ESTADOS)[number];
 export type ProjectStatusUI = 'Activo' | 'En progreso' | 'Cerrado';
+
+export function isClosedProject(estado: string): boolean {
+  return estado === 'FINALIZADO' || estado === 'CANCELADO' || estado === 'ABANDONADO';
+}
 
 /** BD → UI. BORRADOR/PAUSADO = "En progreso" (en preparación o detenido). */
 export function projectStatusToUI(estado: string): ProjectStatusUI {
   if (estado === 'ACTIVO') return 'Activo';
-  if (estado === 'FINALIZADO' || estado === 'CANCELADO') return 'Cerrado';
+  if (isClosedProject(estado)) return 'Cerrado';
   return 'En progreso';
 }
 
 /** Expresión SQL equivalente a projectStatusToUI() para filtrar en la BD. */
 export function projectStatusSql(alias: string): string {
   return `CASE ${alias}.estado WHEN 'ACTIVO' THEN 'Activo'
-            WHEN 'FINALIZADO' THEN 'Cerrado' WHEN 'CANCELADO' THEN 'Cerrado'
+            WHEN 'FINALIZADO' THEN 'Cerrado' WHEN 'CANCELADO' THEN 'Cerrado' WHEN 'ABANDONADO' THEN 'Cerrado'
             ELSE 'En progreso' END`;
 }
 
