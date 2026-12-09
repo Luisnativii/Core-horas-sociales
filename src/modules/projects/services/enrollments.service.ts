@@ -13,13 +13,34 @@
 import type { Transaction } from 'sequelize';
 import { AppError } from '../../../core/errors/app-error.js';
 import { execReturning, selectOne, withTransaction } from '../../../core/database/sql.js';
-import { ENROLLMENT_ACTIVE_SQL } from '../../shared/labels.js';
+import { ENROLLMENT_ACTIVE_SQL, isClosedProject } from '../../shared/labels.js';
 import { generoFromUI, studentNameSql } from '../../students/index.js';
 import type { EnrollStudentInput, UpdateEnrollmentInput } from '../schemas/project.schemas.js';
 import { resolveCareerId } from './catalog-resolver.js';
 import { fetchProjectStudents, type ProjectStudentDTO } from './project.queries.js';
 
 const CLOSED_ENROLLMENT = ['FINALIZADA', 'RETIRADA', 'CANCELADA'];
+
+async function assertAvailableSeat(projectId: string, project: { estado: string; cupos: number | null }, t: Transaction): Promise<void> {
+  if (isClosedProject(project.estado)) {
+    throw AppError.conflict('El proyecto está cerrado: no admite nuevas inscripciones');
+  }
+  if (project.cupos === null) return;
+
+  // Una consulta nueva ve las altas confirmadas mientras se esperaba el candado.
+  const capacity = await selectOne<{ ocupados: number }>(
+    `SELECT count(*)::int AS ocupados FROM project_enrollments
+     WHERE project_id = :projectId AND estado IN ${ENROLLMENT_ACTIVE_SQL}`,
+    { projectId },
+    t,
+  );
+  if (capacity && capacity.ocupados >= project.cupos) {
+    throw AppError.conflict('El proyecto no tiene cupos disponibles', {
+      cupos: project.cupos,
+      ocupados: capacity.ocupados,
+    });
+  }
+}
 
 interface StudentRow {
   id: string;
@@ -63,24 +84,13 @@ export const enrollmentsService = {
 
   /** Inscribe dentro de una transacción existente (lo reutiliza la creación de proyectos). */
   async enrollInTransaction(projectId: string, input: EnrollStudentInput, t: Transaction): Promise<string> {
-    const project = await selectOne<{ estado: string; cupos: number | null; ocupados: number }>(
-      `SELECT p.estado, p.cupos,
-              (SELECT count(*) FROM project_enrollments pe
-                WHERE pe.project_id = p.id AND pe.estado IN ${ENROLLMENT_ACTIVE_SQL})::int AS ocupados
-       FROM projects p WHERE p.id = :projectId FOR UPDATE OF p`,
+    const project = await selectOne<{ estado: string; cupos: number | null }>(
+      'SELECT estado, cupos FROM projects WHERE id = :projectId FOR UPDATE',
       { projectId },
       t,
     );
     if (!project) throw AppError.notFound('Proyecto no encontrado');
-    if (project.estado === 'FINALIZADO' || project.estado === 'CANCELADO') {
-      throw AppError.conflict('El proyecto está cerrado: no admite nuevas inscripciones');
-    }
-    if (project.cupos != null && project.ocupados >= project.cupos) {
-      throw AppError.conflict('El proyecto no tiene cupos disponibles', {
-        cupos: project.cupos,
-        ocupados: project.ocupados,
-      });
-    }
+    await assertAvailableSeat(projectId, project, t);
 
     const careerId = await resolveCareerId(input, t);
     const genero = input.genero !== undefined ? generoFromUI(input.genero) : undefined;
@@ -148,12 +158,21 @@ export const enrollmentsService = {
 
   async update(projectId: string, enrollmentId: string, input: UpdateEnrollmentInput): Promise<ProjectStudentDTO> {
     return withTransaction(async (t) => {
+      const project = await selectOne<{ estado: string; cupos: number | null }>(
+        'SELECT estado, cupos FROM projects WHERE id = :projectId FOR UPDATE',
+        { projectId },
+        t,
+      );
+      if (!project) throw AppError.notFound('Proyecto no encontrado');
       const enrollment = await selectOne<{ id: string; student_id: string; estado: string }>(
         'SELECT id, student_id, estado FROM project_enrollments WHERE id = :enrollmentId AND project_id = :projectId',
         { enrollmentId, projectId },
         t,
       );
       if (!enrollment) throw AppError.notFound('Inscripción no encontrada en este proyecto');
+      if (input.estado && !CLOSED_ENROLLMENT.includes(input.estado) && CLOSED_ENROLLMENT.includes(enrollment.estado)) {
+        await assertAvailableSeat(projectId, project, t);
+      }
 
       const student = await selectOne<StudentRow>(
         `SELECT s.id, s.carnet, s.nombres, ${studentNameSql('s')} AS nombre,

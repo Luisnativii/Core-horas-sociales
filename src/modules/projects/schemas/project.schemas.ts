@@ -99,7 +99,8 @@ export const createProjectSchema = z.object(projectFields);
 export const updateProjectSchema = z
   .object(projectFields)
   .partial()
-  .refine((value) => Object.keys(value).length > 0, { message: 'Envíe al menos un campo a actualizar' });
+  .extend({ revision: z.string().datetime().optional() })
+  .refine((value) => Object.keys(value).some((key) => key !== 'revision'), { message: 'Envíe al menos un campo a actualizar' });
 
 export const projectIdParamsSchema = z.object({ id: uuidParam });
 export const enrollmentParamsSchema = z.object({ id: uuidParam, enrollmentId: uuidParam });

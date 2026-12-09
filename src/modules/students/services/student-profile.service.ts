@@ -20,14 +20,13 @@ import { createHash } from 'node:crypto';
 import type { Transaction } from 'sequelize';
 import { AppError } from '../../../core/errors/app-error.js';
 import { execReturning, selectAll, selectOne, withTransaction } from '../../../core/database/sql.js';
-import { ENROLLMENT_ACTIVE_SQL, projectStatusToUI, type ProjectStatusUI } from '../../shared/labels.js';
+import { ENROLLMENT_ACTIVE_SQL, isClosedProject, projectStatusToUI, type ProjectStatusUI } from '../../shared/labels.js';
 import { generoToUI, studentNameSql, type GeneroUI } from '../student-display.js';
 import type { CreateManualHoursInput } from '../schemas/student.schemas.js';
 
 export const HORAS_REQUISITO = 600;
 export const SYSTEM_PROJECT_KEY = 'ASIGNACIONES_MANUALES';
 
-const CLOSED_PROJECT = ['FINALIZADO', 'CANCELADO'];
 const CLOSED_ENROLLMENT_NO_HOURS = ['RETIRADA', 'CANCELADA'];
 
 export type HourOrigin = 'IMPORTACION' | 'MANUAL';
@@ -42,6 +41,8 @@ export interface StudentHourMovementDTO {
   horas: number;
   naturaleza: Naturaleza;
   origen: HourOrigin;
+  aplicativoOrigen: 'CORE' | 'SERVICIO' | null;
+  revocable: boolean;
   fecha: string;
   concepto: string | null;
   descripcion: string | null;
@@ -159,6 +160,7 @@ interface MovementRow {
   horas: number;
   naturaleza: Naturaleza;
   origen: HourOrigin;
+  aplicativo_origen: 'CORE' | 'SERVICIO' | null;
   fecha: string;
   concepto: string | null;
   descripcion: string | null;
@@ -169,7 +171,7 @@ interface MovementRow {
 
 const MOVEMENTS_SQL = `
   SELECT hm.id, hm.enrollment_id, p.id AS project_id, p.titulo AS proyecto, i.nombre AS institucion,
-         hm.horas, hm.naturaleza, hm.origen, to_char(hm.fecha_horas, 'YYYY-MM-DD') AS fecha,
+         hm.horas, hm.naturaleza, hm.origen, hm.aplicativo_origen, to_char(hm.fecha_horas, 'YYYY-MM-DD') AS fecha,
          hm.concepto, hm.descripcion, u.id AS user_id,
          NULLIF(btrim(concat_ws(' ', u.nombres, u.apellidos)), '') AS user_nombre, hm.registrado_en
   FROM hour_movements hm
@@ -190,6 +192,8 @@ function movementToDTO(m: MovementRow): StudentHourMovementDTO {
     horas: m.horas,
     naturaleza: m.naturaleza,
     origen: m.origen,
+    aplicativoOrigen: m.aplicativo_origen,
+    revocable: m.origen === 'MANUAL' && m.aplicativo_origen !== 'SERVICIO',
     fecha: m.fecha,
     concepto: m.concepto,
     descripcion: m.descripcion,
@@ -360,7 +364,7 @@ async function resolveEnrollment(
     return { enrollmentId: existing.id, naturaleza: project.naturaleza };
   }
 
-  if (CLOSED_PROJECT.includes(project.estado)) {
+  if (isClosedProject(project.estado)) {
     throw AppError.conflict(
       'El proyecto está cerrado y el estudiante no participa en él. Use el proyecto interno de asignaciones manuales.',
       { field: 'projectId', estado: project.estado },
@@ -414,6 +418,8 @@ export const studentProfileService = {
     ctx: { userId: string; actor: string; idempotencyKey: string | null },
   ): Promise<ManualHoursResult> {
     return withTransaction(async (t) => {
+      // Servicio bloquea proyecto antes de estudiante. Conservar el mismo orden.
+      await selectOne('SELECT id FROM projects WHERE id = :projectId FOR UPDATE', { projectId: input.projectId }, t);
       // Serializa asignaciones del mismo estudiante (y la verificación de idempotencia).
       const student = await selectOne<{ id: string }>(
         'SELECT id FROM students WHERE id = :studentId FOR UPDATE',
@@ -459,8 +465,8 @@ export const studentProfileService = {
 
       const [movement] = await execReturning<{ id: string }>(
         `INSERT INTO hour_movements
-           (enrollment_id, horas, naturaleza, fecha_horas, origen, concepto, descripcion, registrado_por, solicitud_id)
-         VALUES (:enrollmentId, :horas, :naturaleza, :fechaHoras, 'MANUAL', :concepto, :descripcion, :userId, :solicitudId)
+           (enrollment_id, horas, naturaleza, fecha_horas, origen, concepto, descripcion, registrado_por, solicitud_id, aplicativo_origen)
+         VALUES (:enrollmentId, :horas, :naturaleza, :fechaHoras, 'MANUAL', :concepto, :descripcion, :userId, :solicitudId, 'CORE')
          RETURNING id`,
         {
           enrollmentId,
@@ -501,8 +507,14 @@ export const studentProfileService = {
       );
       if (!student) throw AppError.notFound('Estudiante no encontrado');
 
-      const movement = await selectOne<{ id: string; origen: HourOrigin; enrollment_id: string; es_sistema: boolean }>(
-        `SELECT hm.id, hm.origen, hm.enrollment_id, (p.atributos ? 'sistema') AS es_sistema
+      const movement = await selectOne<{
+        id: string;
+        origen: HourOrigin;
+        aplicativo_origen: 'CORE' | 'SERVICIO' | null;
+        enrollment_id: string;
+        es_sistema: boolean;
+      }>(
+        `SELECT hm.id, hm.origen, hm.aplicativo_origen, hm.enrollment_id, (p.atributos ? 'sistema') AS es_sistema
          FROM hour_movements hm
          JOIN project_enrollments pe ON pe.id = hm.enrollment_id
          JOIN projects p             ON p.id = pe.project_id
@@ -517,6 +529,9 @@ export const studentProfileService = {
         throw AppError.forbidden(
           'Los movimientos importados del CSS no se pueden eliminar manualmente. Corríjalos con una nueva importación.',
         );
+      }
+      if (movement.aplicativo_origen === 'SERVICIO') {
+        throw AppError.forbidden('La acreditación pertenece a ServicioHorasSociales.');
       }
 
       await execReturning('DELETE FROM hour_movements WHERE id = :movementId RETURNING id', { movementId }, t);

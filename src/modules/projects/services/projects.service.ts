@@ -8,6 +8,7 @@ import { execReturning, selectAll, selectOne, withTransaction } from '../../../c
 import { institutionsService } from '../../institutions/index.js';
 import {
   naturalezaFromClasificaciones,
+  PROJECT_ESTADOS,
   projectStatusFromUI,
   projectStatusToUI,
   type ProjectClasificacion,
@@ -44,7 +45,7 @@ function resolveEstado(input: { estado?: string; status?: string }): string | un
   const estado = projectStatusFromUI(raw);
   if (!estado) {
     throw AppError.unprocessable(`Estado de proyecto no reconocido: "${raw}"`, {
-      admitidos: ['Activo', 'En progreso', 'Cerrado', 'BORRADOR', 'ACTIVO', 'PAUSADO', 'FINALIZADO', 'CANCELADO'],
+      admitidos: ['Activo', 'En progreso', 'Cerrado', ...PROJECT_ESTADOS],
     });
   }
   return estado;
@@ -266,15 +267,18 @@ export const projectsService = {
   async update(id: string, input: UpdateProjectInput): Promise<ProjectDetailDTO> {
     return withTransaction(async (t) => {
       const current = await selectOne<{
-        institution_id: string; fecha_cierre: string | null; es_sistema: boolean; titulo: string; correlativo_css: string | null;
+        institution_id: string; fecha_cierre: string | null; es_sistema: boolean; titulo: string; correlativo_css: string | null; revision: string;
       }>(
         `SELECT institution_id, to_char(fecha_cierre, 'YYYY-MM-DD') AS fecha_cierre, (atributos ? 'sistema') AS es_sistema,
-                titulo, correlativo_css
+                titulo, correlativo_css, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS revision
          FROM projects WHERE id = :id FOR UPDATE`,
         { id },
         t,
       );
       if (!current) throw AppError.notFound('Proyecto no encontrado');
+      if (input.revision !== undefined && input.revision !== current.revision) {
+        throw AppError.conflict('El proyecto cambió desde que se abrió el formulario.');
+      }
       // Las horas manuales/convalidaciones se registran como INTERNAS: el proyecto de sistema conserva SS_INTERNO.
       if (current.es_sistema && input.clasificaciones && !input.clasificaciones.includes('SS_INTERNO')) {
         throw AppError.conflict(

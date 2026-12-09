@@ -268,8 +268,12 @@ export const institutionsService = {
       const columns = toColumns(input);
       const names = Object.keys(columns);
       if (names.length > 0) {
+        const assignments = names.map((name) => `${name} = :${name}`);
+        if (input.telefono !== undefined) {
+          assignments.push('contacto_extension = CASE WHEN telefono IS DISTINCT FROM :telefono THEN NULL ELSE contacto_extension END');
+        }
         await execReturning(
-          `UPDATE institutions SET ${names.map((n) => `${n} = :${n}`).join(', ')} WHERE id = :id RETURNING id`,
+          `UPDATE institutions SET ${assignments.join(', ')} WHERE id = :id RETURNING id`,
           { ...columns, id },
           t,
         );
